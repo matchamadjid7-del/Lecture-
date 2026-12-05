@@ -78,6 +78,18 @@ textarea{min-height:150px;resize:vertical}
 .trans{font-family:var(--serif);font-size:22px;margin:10px 0 6px;color:var(--a)}
 .def{margin:6px 0}
 .ex{font-family:var(--serif);font-style:italic;color:var(--muted);margin:10px 0 0}
+.dgroup{margin:10px 0 4px}
+.dgroup .cl{display:block;margin-bottom:2px}
+.dgroup ol{margin:0;padding-left:22px}
+.dgroup li{margin:3px 0}
+.sec{font-size:13px;color:var(--muted);font-weight:600;margin:14px 0 2px}
+.arbox{margin:12px 0 4px;padding:10px 12px;border-radius:12px;background:var(--paper);border:1px solid var(--line)}
+.arbox .sec{margin-top:0}
+.ar{direction:rtl;text-align:right;font-family:"Geeza Pro","Noto Naskh Arabic","Segoe UI",Tahoma,sans-serif;font-size:21px;line-height:1.7}
+.ar .arw{display:inline-block;margin:0 0 0 12px;color:var(--a);font-weight:600}
+.arsens{font-size:12px;color:var(--muted);font-family:var(--sans);margin:2px 0 0;direction:ltr;text-align:left}
+.chip.sa{display:inline-flex;gap:8px;align-items:baseline}
+.chip .ara{direction:rtl;font-size:16px;color:var(--a);font-family:"Geeza Pro","Noto Naskh Arabic","Segoe UI",Tahoma,sans-serif}
 .quote{font-family:var(--serif);font-style:italic;color:var(--muted);border-left:3px solid var(--line);padding-left:12px;margin:0 0 12px}
 .answer{white-space:pre-wrap;font-size:17px}
 .chips{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
@@ -228,32 +240,181 @@ async function defOf(w,lc){
   const d=await r.json();
   const arr=d[lc]||d[Object.keys(d)[0]];
   if(!arr||!arr.length)return null;
-  const first=arr[0],defs=(first.definitions||[]).map(x=>plain(x.definition||'')).filter(Boolean).slice(0,2);
-  const ex=(first.definitions||[]).flatMap(x=>x.examples||[]).map(plain).filter(Boolean)[0]||'';
-  return {pos:first.partOfSpeech||'',text:defs.join(' ; '),ex};
+  const groups=[];let total=0;
+  arr.slice(0,4).forEach(e=>{
+    const ds=(e.definitions||[]).map(x=>plain(x.definition||'')).filter(Boolean).slice(0,3);
+    if(ds.length&&total<5){const keep=ds.slice(0,5-total);total+=keep.length;groups.push({pos:e.partOfSpeech||'',defs:keep});}
+  });
+  if(!groups.length)return null;
+  const first=arr[0];
+  const ex=arr.flatMap(e=>(e.definitions||[]).flatMap(x=>x.examples||[])).map(plain).filter(Boolean)[0]||'';
+  let lemma='';
+  const frm=(first.definitions&&first.definitions[0]&&first.definitions[0].definition)||'';
+  if(/forme|participe|pluriel|féminin|masculin|conjugu|personne|singulier|subjonctif|imparfait|futur|présent|passé|inflect|plural|past|tense|form of|variant|comparative|superlative|gerund|participle/i.test(plain(frm))){
+    const links=[...new DOMParser().parseFromString(frm,'text/html').querySelectorAll('a[href*="/wiki/"]')].map(a=>a.textContent.trim()).filter(x=>x&&!/\s/.test(x));
+    if(links.length)lemma=links[links.length-1];
+  }
+  return {pos:groups[0].pos,text:groups[0].defs.slice(0,2).join(' ; '),ex,lemma,groups};
+}
+
+/* Texte brut des pages Wiktionnaire (mis en cache) : sert aux synonymes et à l'arabe */
+const wcache=new Map();
+function wikitext(host,w){
+  const key=host+'|'+w;if(wcache.has(key))return wcache.get(key);
+  const p=(async()=>{
+    const r=await fetch('https://'+host+'.wiktionary.org/w/api.php?action=parse&prop=wikitext&format=json&origin=*&redirects=1&page='+encodeURIComponent(w));
+    const j=await r.json();
+    return (j&&j.parse&&j.parse.wikitext&&j.parse.wikitext['*'])||'';
+  })().catch(()=>'');
+  wcache.set(key,p);return p;
+}
+function frSection(t,code){
+  const parts=t.split(/^(?===\s*\{\{langue\|)/m);
+  return parts.find(p=>new RegExp('^==\\s*\\{\\{langue\\|'+code+'\\}\\}').test(p))||'';
+}
+function enSection(t,name){
+  const parts=t.split(/^(?===[^=])/m);
+  return parts.find(p=>new RegExp('^==\\s*'+name+'\\s*==').test(p))||'';
+}
+function otherSection(t,lc){
+  const mark={es:'{{lengua|es}}',it:'{{-it-}}',pt:'{{-pt-}}',de:'{{Sprache|Deutsch}}'}[lc];
+  if(!mark)return t;
+  const parts=t.split(/^(?=(?:==\s*\{\{lengua\|)|(?:\{\{-(?:it|pt|es|fr|en|de|la|nl|ca|ro|ru|ja|zh|ar)-\}\})|(?:==[^=\n]*\{\{Sprache\|))/m);
+  return parts.filter(p=>p.includes(mark)).join('\n')||t;
+}
+/* Nettoie et filtre une liste de mots candidats */
+function cleanList(arr,exclude,max){
+  const seen=new Set((exclude||[]).map(norm)),out=[];
+  for(let x of arr){
+    x=String(x||'').replace(/<[^>]*>/g,'').replace(/\{\{[^}]*\}\}/g,'').replace(/\s+/g,' ').trim();
+    if(!x||x.length>40||/[:#|{}\[\]=()<>\/]/.test(x)||x.split(' ').length>3)continue;
+    const k=norm(x);if(seen.has(k))continue;
+    seen.add(k);out.push(x);if(out.length>=max)break;
+  }
+  return out;
+}
+function linksIn(s){
+  const out=[],re=/\[\[([^\]|#]+)|\{\{(?:lien|l|ll)\|([^|}]+)(?:\|([^|}]*))?/g;let m;
+  while((m=re.exec(s))){
+    if(m[1]!==undefined)out.push(m[1]);
+    else out.push(/^[a-z]{2,3}(-[a-z]+)?$/.test(m[2])&&m[3]?m[3]:m[2]); /* {{lien|mot|fr}} ou {{l|en|mot}} */
+  }
+  return out;
+}
+function tplArgs(s,names){
+  const out=[],re=new RegExp('\\{\\{(?:'+names+')\\|([^}]*)\\}\\}','gi');let m;
+  while((m=re.exec(s))){
+    const a=m[1].split('|').filter(x=>x&&!/=/.test(x));
+    if(a.length&&/^[a-z]{2,3}(-[a-z]+)?$/.test(a[0])&&a.length>1)a.shift();
+    out.push(...a);
+  }
+  return out;
 }
 async function synOf(w,lc){
-  if(lc==='en'){
-    const r=await fetch('https://api.datamuse.com/words?rel_syn='+encodeURIComponent(w)+'&max=4');
-    return (await r.json()).map(x=>x.word);
-  }
+  const ex=[w];
   if(lc==='fr'){
-    const r=await fetch('https://fr.wiktionary.org/w/api.php?action=parse&prop=wikitext&format=json&origin=*&page='+encodeURIComponent(w));
-    const j=await r.json();const t=j&&j.parse&&j.parse.wikitext&&j.parse.wikitext['*'];if(!t)return [];
-    const i=t.indexOf('{{S|synonymes}}');if(i<0)return [];
-    const rest=t.slice(i+15).split(/\n(?:=|\{\{S\|)/)[0];
-    const out=[];(rest.match(/\[\[([^\]|#]+)/g)||[]).forEach(m=>{const x=m.slice(2).trim();if(x&&!out.includes(x))out.push(x);});
-    return out.slice(0,4);
+    const sec=frSection(await wikitext('fr',w),'fr');if(!sec)return [];
+    const chunks=sec.split(/\{\{S\|synonymes[^}]*\}\}/).slice(1);
+    const all=[];
+    chunks.forEach(c=>{const body=c.split(/\n(?:=|\{\{S\|)/)[0];linksIn(body).forEach(x=>all.push(x));});
+    return cleanList(all,ex,8);
   }
+  if(lc==='en'){
+    let all=[];
+    const sec=enSection(await wikitext('en',w),'English');
+    if(sec){
+      sec.split(/^={3,6}\s*Synonyms\s*={3,6}\s*$/m).slice(1).forEach(c=>{
+        const body=c.split(/^=/m)[0];
+        all.push(...linksIn(body));
+      });
+      all.push(...tplArgs(sec,'syn|synonyms'));
+    }
+    let out=cleanList(all,ex,8);
+    if(out.length<4){
+      try{
+        const r=await fetch('https://api.datamuse.com/words?rel_syn='+encodeURIComponent(w)+'&max=8');
+        const dm=(await r.json()).map(x=>x.word);
+        out=cleanList([...out,...dm],ex,6);
+      }catch(e){}
+    }
+    return out;
+  }
+  const t=otherSection(await wikitext(lc,w),lc);
+  if(!t)return [];
+  const lines=t.split('\n'),body=[];let on=false;
+  const isHead=l=>/^=+.*=+\s*$/.test(l)||/^\{\{-[^}]*-\}\}\s*$/.test(l)||/^\{\{[^|{}]+\}\}\s*$/.test(l);
+  const isSyn=l=>/sin[oóô]nim|synonym|-sin-|مرادف|類義語|同義|同义/i.test(l);
+  for(const l of lines){if(isHead(l)){on=isSyn(l);continue;}if(on)body.push(l);}
+  const all=[...linksIn(body.join('\n')),...tplArgs(t,'sin[oóô]nimos?|synonyms?')];
+  return cleanList(all,ex,6);
+}
+async function synList(base,word,lc){
+  let syn=await synOf(base,lc).catch(()=>[]);
+  if(!syn.length&&base!==word)syn=await synOf(word,lc).catch(()=>[]);
+  return syn;
+}
+
+/* Traduction arabe : d'abord le Wiktionnaire (par sens), puis traduction automatique en secours */
+function labelOf(s){return String(s||'').replace(/\{\{[^}]*\}\}/g,'').replace(/\[\[(?:[^\]|]*\|)?([^\]]*)\]\]/g,'$1').replace(/'{2,}/g,'').trim().slice(0,60);}
+function groupAr(sec,host){
+  const groups=[];let cur='',idx=-1;
+  const startRe=host==='fr'?/\{\{(?:trad-début|\()(?:\|([^}|]*))?/:/\{\{(?:trans-top|checktrans-top|trans-top-also)(?:\|([^}|]*))?/;
+  const arLine=host==='fr'?/\{\{T\|ar\}\}/:/^\*+:?\s*Arabic:/;
+  const wordRe=host==='fr'?/\{\{trad[+-]?\|ar\|([^|}=]+)/g:/\{\{(?:t\+?|tt\+?|t-simple|t-check|t\+check)\|ar\|([^|}=]+)/g;
+  for(const l of sec.split('\n')){
+    const s=l.match(startRe);if(s){cur=labelOf(s[1]);continue;}
+    if(arLine.test(l)){
+      const ws=[];let m;wordRe.lastIndex=0;
+      while((m=wordRe.exec(l)))ws.push(m[1].trim());
+      if(ws.length)groups.push({s:cur,w:ws});
+    }
+  }
+  return groups;
+}
+async function arList(base,word,lc){
+  let groups=[];
+  try{
+    if(lc==='fr'){const sec=frSection(await wikitext('fr',base),'fr');groups=groupAr(sec,'fr');}
+    else if(lc==='en'){const sec=enSection(await wikitext('en',base),'English');groups=groupAr(sec,'en');}
+  }catch(e){}
+  const seen=new Set(),out=[];
+  groups.forEach(g=>{
+    const w=g.w.filter(x=>x&&/[\u0600-\u06FF]/.test(x)&&!seen.has(x)&&(seen.add(x),true)).slice(0,4);
+    if(w.length&&out.length<5)out.push({s:g.s,w});
+  });
+  if(out.length)return out;
+  try{
+    const t=await trans(base,lc,'ar');
+    if(t&&/[\u0600-\u06FF]/.test(t))return [{s:'',w:[t.trim()]}];
+  }catch(e){}
   return [];
 }
 async function lookup(w,lang,tgt){
-  const lc=LC[lang]||'fr',word=w.toLowerCase(),same=LC[tgt]===lc;
-  const [def,tr,syn]=await Promise.all([
-    defOf(word,lc).catch(()=>null),
-    same?Promise.resolve(''):trans(word,lc,LC[tgt]).catch(()=>''),
-    synOf(word,lc).catch(()=>[])]);
-  return {lemme:word,classe:(def&&def.pos)||'',traduction:tr,definition:(def&&def.text)||'',synonymes:syn,exemple:(def&&def.ex)||''};
+  const lc=LC[lang]||'fr',word=w.toLowerCase(),same=LC[tgt]===lc,tgtAr=LC[tgt]==='ar';
+  const trP=(same||tgtAr)?Promise.resolve(''):trans(word,lc,LC[tgt]).catch(()=>'');
+  let def=await defOf(word,lc).catch(()=>null),base=word;
+  if(def&&def.lemma&&norm(def.lemma)!==norm(word)){
+    const lem=def.lemma.toLowerCase();
+    const d2=await defOf(lem,lc).catch(()=>null);
+    if(d2&&d2.text){def=d2;base=lem;}
+  }
+  const [syn,arabe]=await Promise.all([synList(base,word,lc),lc==='ar'?Promise.resolve([]):arList(base,word,lc)]);
+  const tr=await trP;
+  return {lemme:base,classe:(def&&def.pos)||'',traduction:tr,definition:(def&&def.text)||'',groupes:(def&&def.groups)||[],synonymes:syn,arabe,exemple:(def&&def.ex)||''};
+}
+async function arMore(){
+  const l=S.look;if(!l||l.defAr!==undefined)return;
+  const lc=LC[l.lang]||'fr',tok=S.tok;
+  const b=$('#arplus');if(b){b.disabled=true;b.textContent='Traduction en cours…';}
+  try{
+    const defs=(l.groupes&&l.groupes.length?l.groupes[0].defs.slice(0,2):[l.def]).filter(Boolean).join(' ; ').slice(0,400);
+    const dAr=defs?await trans(defs,lc,'ar').catch(()=>''):'';
+    const sAr=[];for(const s of l.syn)sAr.push(await trans(s,lc,'ar').catch(()=>''));
+    if(tok!==S.tok)return;
+    if(!dAr&&!sAr.some(Boolean)){toast('Traduction arabe indisponible pour le moment.');if(b){b.disabled=false;b.textContent='Traduire la définition et les synonymes en arabe';}return;}
+    l.defAr=dAr;l.synAr=sAr;
+    sheet(wordSheet());
+  }catch(e){if(tok===S.tok&&b){b.disabled=false;b.textContent='Traduire la définition et les synonymes en arabe';}}
 }
 
 /* ---------- Feuille (modal) ---------- */
@@ -420,7 +581,7 @@ function wordAt(x,y){
 function mk(o,lang,book){
   return {id:'w'+Date.now().toString(36)+Math.random().toString(36).slice(2,6),mot:String(o.lemme||o.mot||'').trim(),classe:o.classe||'',
     trad:o.traduction||o.trad||'',def:o.definition||o.def||'',syn:Array.isArray(o.synonymes||o.syn)?(o.synonymes||o.syn):[],
-    ex:o.exemple||o.ex||'',lang,livre:book||'',lv:0,date:Date.now()};
+    ex:o.exemple||o.ex||'',groupes:o.groupes||[],ar:o.arabe||o.ar||[],lang,livre:book||'',lv:0,date:Date.now()};
 }
 const inVocab=l=>S.vocab[S.who].some(x=>norm(x.mot)===norm(l.mot)&&x.lang===l.lang);
 async function addEntries(arr){
@@ -437,7 +598,7 @@ async function openWord(w,ctx){
   try{
     const r=await lookup(w,lang,tgt);
     if(tok!==S.tok)return;
-    if(!r.definition&&!r.traduction){
+    if(!r.definition&&!r.traduction&&!(r.arabe&&r.arabe.length)){
       sheet(`<h2>${esc(w)}</h2><p class="muted">Aucun résultat. Vérifie ta connexion ou essaie un autre mot.</p><div class="row"><button class="btn primary" data-act="retry">Réessayer</button><button class="btn" data-act="closesheet">Fermer</button></div>`);
       return;
     }
@@ -449,11 +610,20 @@ async function openWord(w,ctx){
   }
 }
 function wordSheet(){
-  const l=S.look,has=inVocab(l);
+  const l=S.look,has=inVocab(l),lc=LC[l.lang]||'fr';
+  const groups=(l.groupes&&l.groupes.length)?l.groupes:(l.def?[{pos:l.classe||'',defs:[l.def]}]:[]);
+  const defHTML=groups.map(g=>`<div class="dgroup">${groups.length>1&&g.pos?`<span class="cl">${esc(g.pos)}</span>`:''}${g.defs.length>1?`<ol>${g.defs.map(x=>`<li>${esc(x)}</li>`).join('')}</ol>`:`<p class="def">${esc(g.defs[0])}</p>`}</div>`).join('');
+  const synHTML=l.syn.length?`<div class="sec">Synonymes</div><div class="chips">${l.syn.map((x,i)=>{const a=l.synAr&&l.synAr[i];return `<span class="chip${a?' sa':''}">${esc(x)}${a?`<span class="ara" lang="ar">${esc(a)}</span>`:''}</span>`;}).join('')}</div>`:'';
+  const hasAr=l.ar&&l.ar.length&&lc!=='ar';
+  const canMore=lc!=='ar'&&(l.def||l.syn.length)&&l.defAr===undefined;
+  const arHTML=(hasAr||l.defAr||canMore)&&lc!=='ar'?`<div class="arbox">
+    ${hasAr?`<div class="sec">En arabe</div><div class="ar" lang="ar">${l.ar.map(g=>`<div>${g.w.map(x=>`<span class="arw">${esc(x)}</span>`).join('')}${g.s?`<div class="arsens">${esc(g.s)}</div>`:''}</div>`).join('')}</div>`:''}
+    ${l.defAr?`<div class="sec">Définition en arabe</div><p class="ar" lang="ar">${esc(l.defAr)}</p>`:''}
+    ${canMore?`<button class="mini" id="arplus" data-act="arplus">Traduire la définition et les synonymes en arabe</button>`:''}
+  </div>`:'';
   return `<div class="wh"><h2>${esc(l.mot)}</h2>${l.classe?`<span class="cl">${esc(l.classe)}</span>`:''}</div>
   ${l.forme&&norm(l.forme)!==norm(l.mot)?`<p class="muted">dans le texte : ${esc(l.forme)}</p>`:''}
-  ${l.trad?`<p class="trans">${esc(l.trad)}</p>`:''}${l.def?`<p class="def">${esc(l.def)}</p>`:''}
-  ${l.syn.length?`<div class="chips">${l.syn.map(x=>`<span class="chip">${esc(x)}</span>`).join('')}</div>`:''}
+  ${l.trad?`<p class="trans">${esc(l.trad)}</p>`:''}${defHTML}${synHTML}${arHTML}
   ${l.ex?`<p class="ex">${esc(l.ex)}</p>`:''}
   <div class="row"><button class="btn primary" data-act="addlook" ${has?'disabled':''}>${has?'Dans le carnet':'Ajouter au carnet'}</button><button class="btn" data-act="closesheet">Fermer</button></div>`;
 }
@@ -494,7 +664,7 @@ function vlistHTML(q){
   const V=S.vocab[S.who].filter(e=>!q||norm(e.mot+' '+e.trad+' '+e.def).includes(norm(q))).slice().reverse();
   if(!V.length)return `<div class="empty"><p>${q?'Aucun mot trouvé.':'Touche un mot dans un texte pour l’ajouter ici.'}</p></div>`;
   return V.map(e=>`<article class="word"><div class="w1"><b>${esc(e.mot)}</b>${e.classe?`<span class="cl">${esc(e.classe)}</span>`:''}<span class="lv" title="Maîtrise">${'★'.repeat(e.lv||0)}${'☆'.repeat(3-(e.lv||0))}</span></div>
-  ${e.trad?`<div class="tr">${esc(e.trad)}</div>`:''}${e.def?`<div class="df">${esc(e.def)}</div>`:''}
+  ${e.trad?`<div class="tr">${esc(e.trad)}</div>`:''}${e.ar&&e.ar.length?`<div class="ar" lang="ar">${esc(e.ar.flatMap(g=>g.w).slice(0,3).join(' ، '))}</div>`:''}${e.def?`<div class="df">${esc(e.def)}</div>`:''}
   ${e.syn&&e.syn.length?`<div class="chips">${e.syn.map(x=>`<span class="chip">${esc(x)}</span>`).join('')}</div>`:''}
   ${e.livre?`<div class="muted" style="font-size:13px">Dans « ${esc(e.livre)} »</div>`:''}
   <button class="mini" data-act="delword" data-id="${e.id}">Retirer</button></article>`).join('');
@@ -692,6 +862,7 @@ const ACT={
   selTr(){selTr();},
   selAdd(){const t=S.sel;hideBar();if(!t||t.length>60){toast('Sélectionne un mot ou une courte expression.');return;}openWord(t,t);},
   retry(){if(S.retry)openWord(S.retry.w,S.retry.ctx);},
+  arplus(){arMore();},
   async addlook(){await addEntries([S.look]);sheet(wordSheet());toast('Ajouté au carnet.');},
   async delword(el){const id=el.dataset.id;S.vocab[S.who]=S.vocab[S.who].filter(e=>e.id!==id);await sset('vocab:'+S.who,S.vocab[S.who]);$('#vlist').innerHTML=vlistHTML($('#vq').value);},
   play(el){if(el.dataset.off){toast(el.querySelector('p').textContent);return;}play(el.dataset.k);},
