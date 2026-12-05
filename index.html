@@ -112,6 +112,7 @@ textarea{min-height:150px;resize:vertical}
 .rd.night{--rbg:#0d0c11;--rink:#d8d4e2}
 .rbar{position:sticky;top:0;z-index:3;display:flex;align-items:center;gap:10px;padding:8px 12px;background:var(--rbg);border-bottom:1px solid rgba(128,128,128,.25)}
 .rt{flex:1;min-width:0}
+.rbar .ghost{white-space:nowrap;border-color:rgba(128,128,128,.4)}
 .rt b{display:block;font-family:var(--serif);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .rt small{opacity:.65}
 .ic{width:42px;height:42px;border-radius:12px;font-size:18px;font-weight:700}
@@ -175,6 +176,7 @@ textarea{min-height:150px;resize:vertical}
 </nav>
 <div id="selbar" hidden>
   <button data-act="selTr">Traduire</button>
+  <button data-act="selSpeak">Écouter</button>
   <button data-act="selAdd">Au carnet</button>
 </div>
 <div id="host" hidden></div>
@@ -185,7 +187,7 @@ textarea{min-height:150px;resize:vertical}
 const KINDS=['Roman','Article','Ouvrage','BD','Poème','Autre'];
 const LANGS=['Français','English','Español','Italiano','Deutsch','Português','العربية','日本語','中文'];
 const LC={'Français':'fr','English':'en','Español':'es','Italiano':'it','Deutsch':'de','Português':'pt','العربية':'ar','日本語':'ja','中文':'zh'};
-const DEF_SET={size:20,theme:'auto',target:'Français'};
+const DEF_SET={size:20,theme:'auto',target:'Français',rate:1};
 
 const S={who:null,names:{a:'Lui',b:'Elle'},books:[],vocab:{a:[],b:[]},prog:{a:{},b:{}},set:{a:{},b:{}},
   shelf:'a',view:'load',bad:new Set(),game:null,cur:null,content:null,sel:'',tok:0,look:null,pend:{pages:[]},dirty:false,lastK:null};
@@ -545,6 +547,7 @@ function render(){
   $('#nav').hidden=!['home','vocab','games'].includes(v);
   document.querySelectorAll('#nav button').forEach(b=>b.classList.toggle('on',b.dataset.v===v));
   if(v!=='reader')hideBar();
+  if(v!=='reader'&&S.speaking)stopSpeak();
   let h='';
   if(v==='load')h='<p class="center">Chargement…</p>';
   else if(v==='who')h=whoHTML();
@@ -561,6 +564,7 @@ function whoHTML(){
   <button class="whobtn" style="--c:var(--b)" data-act="pick" data-k="b">${esc(S.names.b)}</button>
   <button class="link" data-act="rename">Changer les prénoms</button>
   <button class="link" data-act="cloudsheet">Partage en ligne</button>
+  <button class="link" data-act="gemsetup">Résumés et quiz (clé Gemini)</button>
   <button class="link" data-act="backup">Sauvegarde et transfert</button></section>`;
 }
 function homeHTML(){
@@ -607,8 +611,8 @@ function addHTML(){
   <label for="f-shelf">Étagère</label><select id="f-shelf">${shelves}</select>
   <label for="f-mode">Contenu</label><select id="f-mode"><option value="text">Texte (coller ou charger un fichier)</option><option value="img">Images de BD</option></select>
   <div id="p-text"><label for="f-text">Colle le texte ici</label><textarea id="f-text"></textarea>
-  <label for="f-file">ou charge un fichier .txt</label><input id="f-file" type="file" accept=".txt,.md,text/plain"></div>
-  <div id="p-img" hidden><label for="f-imgs">Pages de la BD (dans l’ordre des noms de fichiers)</label><input id="f-imgs" type="file" accept="image/*" multiple></div>
+  <label for="f-file">ou charge un fichier .txt ou .pdf</label><input id="f-file" type="file" accept=".txt,.md,.pdf,text/plain,application/pdf"></div>
+  <div id="p-img" hidden><label for="f-imgs">Pages de la BD : images ou PDF (dans l’ordre des noms de fichiers)</label><input id="f-imgs" type="file" accept="image/*,.pdf,application/pdf" multiple></div>
   <p class="muted" id="f-status"></p>
   <div class="row"><button class="btn primary" data-act="savebook">Enregistrer</button><button class="btn" data-act="closesheet">Annuler</button></div>`;
 }
@@ -619,6 +623,99 @@ async function shrink(file){
   const c=document.createElement('canvas');c.width=Math.round(img.width*sc);c.height=Math.round(img.height*sc);
   c.getContext('2d').drawImage(img,0,0,c.width,c.height);URL.revokeObjectURL(url);
   return c.toDataURL('image/jpeg',0.7);
+}
+
+/* ---------- Import de PDF (pdf.js chargé seulement quand on en a besoin) ---------- */
+const PDFJS_BASE='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/';
+let pdfP=null;
+function loadPdfJs(){
+  if(window.pdfjsLib)return Promise.resolve(window.pdfjsLib);
+  if(pdfP)return pdfP;
+  pdfP=(async()=>{
+    await new Promise((res,rej)=>{const sc=document.createElement('script');sc.src=PDFJS_BASE+'pdf.min.js';sc.onload=res;sc.onerror=()=>rej(new Error('pdfjs'));document.head.appendChild(sc);});
+    /* le worker doit venir de la même origine : on le charge puis on en fait un blob local */
+    const w=await fetch(PDFJS_BASE+'pdf.worker.min.js');
+    if(!w.ok)throw new Error('worker');
+    window.pdfjsLib.GlobalWorkerOptions.workerSrc=URL.createObjectURL(new Blob([await w.text()],{type:'text/javascript'}));
+    return window.pdfjsLib;
+  })().catch(e=>{pdfP=null;throw e;});
+  return pdfP;
+}
+const isPdf=f=>/\.pdf$/i.test(f.name)||f.type==='application/pdf';
+async function openPdf(file){
+  const lib=await loadPdfJs();
+  return lib.getDocument({data:await file.arrayBuffer()}).promise;
+}
+/* Reconstitue des paragraphes à partir des lignes du PDF */
+async function pdfText(file,onProg){
+  const pdf=await openPdf(file);
+  const paras=[];let para='';
+  const flush=()=>{if(para.trim())paras.push(para.trim());para='';};
+  const join=t=>{
+    if(!para){para=t;return;}
+    if(/[A-Za-zÀ-ÿ]-$/.test(para)&&/^[a-zà-ÿ]/.test(t))para=para.slice(0,-1)+t;   /* mot coupé en fin de ligne */
+    else para+=' '+t;
+  };
+  for(let p=1;p<=pdf.numPages;p++){
+    if(onProg)onProg(p,pdf.numPages);
+    const page=await pdf.getPage(p);
+    const tc=await page.getTextContent();
+    const lines=[];let cur=null;
+    for(const it of tc.items){
+      if(typeof it.str!=='string')continue;
+      const x=it.transform[4],y=it.transform[5],h=it.height||Math.abs(it.transform[3])||10;
+      if(cur&&Math.abs(y-cur.y)<h*0.5){
+        if(x-cur.end>h*0.25&&!/\s$/.test(cur.t)&&!/^\s/.test(it.str))cur.t+=' ';
+        cur.t+=it.str;cur.end=x+(it.width||0);
+      }else{
+        cur={t:it.str,x,y,h,end:x+(it.width||0)};lines.push(cur);
+      }
+    }
+    let L=lines.map(l=>({...l,t:l.t.replace(/\s+/g,' ').trim()})).filter(l=>l.t);
+    /* numéros de page isolés en haut ou en bas */
+    if(L.length>2){
+      if(/^\d{1,4}$/.test(L[0].t))L.shift();
+      if(L.length&&/^\d{1,4}$/.test(L[L.length-1].t))L.pop();
+    }
+    if(!L.length)continue;
+    const gaps=[];for(let i=1;i<L.length;i++){const g=L[i-1].y-L[i].y;if(g>0)gaps.push(g);}
+    gaps.sort((a,b)=>a-b);
+    const med=gaps.length?gaps[Math.floor(gaps.length/2)]:0;
+    const xs=L.map(l=>l.x).sort((a,b)=>a-b),left=xs[Math.floor(xs.length*0.1)];
+    L.forEach((l,i)=>{
+      let brk=false;
+      if(i===0){brk=!!para&&/[.!?…»"”:]$/.test(para);}
+      else{
+        const g=L[i-1].y-l.y,prevEnd=/[.!?…»"”:]$/.test(L[i-1].t);
+        if(med&&g>med*1.45)brk=true;
+        else if(prevEnd&&l.x>left+l.h*0.8)brk=true;   /* alinéa */
+        else if(/^[—–-]\s/.test(l.t)&&prevEnd)brk=true; /* dialogue */
+      }
+      if(brk)flush();
+      join(l.t);
+    });
+    page.cleanup();
+  }
+  flush();
+  const text=paras.join('\n');
+  if(text.replace(/\s/g,'').length<Math.min(200,pdf.numPages*40)){const e=new Error('scan');e.scan=true;throw e;}
+  return text;
+}
+/* Chaque page du PDF devient une image (pour les BD ou les PDF scannés) */
+async function pdfImages(file,onProg){
+  const pdf=await openPdf(file);const out=[];
+  for(let p=1;p<=pdf.numPages;p++){
+    if(onProg)onProg(p,pdf.numPages);
+    const page=await pdf.getPage(p);
+    const w=page.getViewport({scale:1}).width;
+    const vp=page.getViewport({scale:Math.min(2,1100/w)});
+    const c=document.createElement('canvas');c.width=Math.round(vp.width);c.height=Math.round(vp.height);
+    const ctx=c.getContext('2d');ctx.fillStyle='#fff';ctx.fillRect(0,0,c.width,c.height);
+    await page.render({canvasContext:ctx,viewport:vp}).promise;
+    out.push(c.toDataURL('image/jpeg',0.7));
+    page.cleanup();
+  }
+  return out;
 }
 async function saveBook(){
   const v=id=>($('#'+id)||{}).value||'';
@@ -653,7 +750,7 @@ async function openBook(id){
 }
 function readerHTML(){
   const b=S.cur,s=setg();
-  const bar=`<div class="rbar"><button class="ic" data-act="back" aria-label="Retour">←</button><div class="rt"><b>${esc(b.title)}</b><small>${esc(b.author)}</small></div><button class="ic" data-act="rset" aria-label="Réglages de lecture">Aa</button></div>`;
+  const bar=`<div class="rbar"><button class="ic" data-act="back" aria-label="Retour">←</button><div class="rt"><b>${esc(b.title)}</b><small>${esc(b.author)}</small></div>${S.content&&S.content.type==='text'?`<button class="ic" data-act="rtoggle" aria-label="Lire à voix haute">${S.speaking?'⏹':'🔊'}</button><button class="ghost" data-act="gsum">Résumé</button>`:''}<button class="ic" data-act="rset" aria-label="Réglages de lecture">Aa</button></div>`;
   let body;
   if(!S.content)body='<p class="center">Ouverture…</p>';
   else if(S.content.type==='bd')body=`<div class="pages">${S.content.pages.map((p,i)=>`<img src="${p}" alt="Page ${i+1}">`).join('')}</div>`;
@@ -666,6 +763,7 @@ function rsetHTML(){
   return `<h2>Réglages de lecture</h2>
   <label>Taille du texte</label><div class="seg"><button data-act="sz" data-d="-1">A−</button><button data-act="sz" data-d="1">A+</button></div>
   <label>Ambiance</label><div class="seg" id="thseg">${th}</div>
+  <label>Vitesse de la voix</label><div class="seg" id="rateseg">${[[0.8,'Lente'],[1,'Normale'],[1.25,'Rapide']].map(([v,l])=>`<button class="${(s.rate||1)===v?'on':''}" data-act="rate" data-v="${v}">${l}</button>`).join('')}</div>
   <label for="f-target">Traduire vers</label><select id="f-target">${LANGS.map(x=>`<option ${x===s.target?'selected':''}>${esc(x)}</option>`).join('')}</select>
   <div class="row"><button class="btn primary" data-act="closesheet">Fermer</button></div>`;
 }
@@ -738,7 +836,7 @@ function wordSheet(){
     ${l.defAr?`<div class="sec">Définition en arabe</div><p class="ar" lang="ar">${esc(l.defAr)}</p>`:''}
     ${canMore?`<button class="mini" id="arplus" data-act="arplus">Traduire la définition et les synonymes en arabe</button>`:''}
   </div>`:'';
-  return `<div class="wh"><h2>${esc(l.mot)}</h2>${l.classe?`<span class="cl">${esc(l.classe)}</span>`:''}</div>
+  return `<div class="wh"><h2>${esc(l.mot)}</h2><button class="ghost" data-act="speakword" aria-label="Écouter le mot">🔊</button>${l.classe?`<span class="cl">${esc(l.classe)}</span>`:''}</div>
   ${l.forme&&norm(l.forme)!==norm(l.mot)?`<p class="muted">dans le texte : ${esc(l.forme)}</p>`:''}
   ${l.trad?`<p class="trans">${esc(l.trad)}</p>`:''}${defHTML}${synHTML}${arHTML}
   ${l.ex?`<p class="ex">${esc(l.ex)}</p>`:''}
@@ -784,7 +882,7 @@ function vlistHTML(q){
   ${e.trad?`<div class="tr">${esc(e.trad)}</div>`:''}${e.ar&&e.ar.length?`<div class="ar" lang="ar">${esc(e.ar.flatMap(g=>g.w).slice(0,3).join(' ، '))}</div>`:''}${e.def?`<div class="df">${esc(e.def)}</div>`:''}
   ${e.syn&&e.syn.length?`<div class="chips">${e.syn.map(x=>`<span class="chip">${esc(x)}</span>`).join('')}</div>`:''}
   ${e.livre?`<div class="muted" style="font-size:13px">Dans « ${esc(e.livre)} »</div>`:''}
-  <button class="mini" data-act="delword" data-id="${e.id}">Retirer</button></article>`).join('');
+  <button class="mini" style="margin-right:16px" data-act="speakvoc" data-id="${e.id}">Écouter</button><button class="mini" data-act="delword" data-id="${e.id}">Retirer</button></article>`).join('');
 }
 
 /* ---------- Jeux ---------- */
@@ -802,6 +900,7 @@ function gamesHTML(){
   ${g('hang','Mot caché','Devine le mot lettre par lettre (pendu).',nHang>0,'Il faut un mot simple (4 à 13 lettres) avec définition.','var(--b)')}
   ${g('cloze','Mot manquant','Complète des phrases du texte avec tes mots du carnet.',hasText&&V.length>=4,'Il faut un texte et au moins 4 mots dans le carnet.','var(--n)')}
   ${g('words','Mots du texte','Repère des mots rares dans le passage que tu as lu.',hasText,'Ajoute d’abord un texte à la bibliothèque.','var(--a)')}
+  ${g('comp','Compréhension','Questions sur le passage que tu as lu (IA Gemini).',hasText,'Ajoute d’abord un texte à la bibliothèque.','var(--b)')}
   </div>`;
 }
 function play(k){
@@ -815,6 +914,7 @@ function play(k){
     if(qs.length<3){toast('Pas assez de mots pour ce jeu.');return;}
     S.game={type:'qcm',kind:k,qs,i:0,ok:0,ans:null};S.view='game';render();window.scrollTo(0,0);
   }else if(k==='hang')startHang();
+  else if(k==='comp'&&!GEM.key)sheet(gemSetupHTML());
   else bookPicker(k);
 }
 function buildQuiz(type,list){
@@ -876,6 +976,9 @@ async function textGame(k,id){
       });
       if(qs.length<2)return fail('Pas assez de phrases du texte contenant tes mots. Ajoute les mots tels qu’ils apparaissent dans le texte.');
       S.game={type:'qcm',kind:'cloze',qs,i:0,ok:0,ans:null};
+    }else if(k==='comp'){
+      const qs=await buildCompQuiz(ex.part,b.lang);
+      S.game={type:'qcm',kind:'comp',qs,i:0,ok:0,ans:null};
     }else{
       const have=new Set(S.vocab[S.who].map(e=>norm(e.mot)));
       const toks=ex.part.match(/\p{L}{7,}/gu)||[],count={};
@@ -890,7 +993,7 @@ async function textGame(k,id){
       S.game={type:'words',items};
     }
     render();
-  }catch(e){fail('La création a échoué, réessaie.');}
+  }catch(e){fail(k==='comp'?gemErr(e):'La création a échoué, réessaie.');}
 }
 
 function gameHTML(){
@@ -903,7 +1006,7 @@ function gameHTML(){
   if(g.type==='flash'){
     if(g.i>=g.q.length)return top('Cartes mémoire')+resHTML(g.ok,g.q.length);
     const e=g.q[g.i];
-    return top('Cartes mémoire')+`<p class="prog">Carte ${g.i+1} sur ${g.q.length}</p><div class="qcard flash"><div class="big">${esc(e.mot)}</div>
+    return top('Cartes mémoire')+`<p class="prog">Carte ${g.i+1} sur ${g.q.length}</p><div class="qcard flash"><div class="big">${esc(e.mot)}</div><button class="mini" data-act="speakgame">Écouter</button>
     ${g.flip?`${e.trad?`<div class="trans">${esc(e.trad)}</div>`:''}<p class="def">${esc(e.def)}</p>${e.syn&&e.syn.length?`<div class="chips" style="justify-content:center">${e.syn.map(x=>`<span class="chip">${esc(x)}</span>`).join('')}</div>`:''}${e.ex?`<p class="ex">${esc(e.ex)}</p>`:''}
     <div class="row" style="justify-content:center"><button class="btn" data-act="know" data-v="0">À revoir</button><button class="btn primary" data-act="know" data-v="1">Je savais</button></div>`
     :`<button class="btn primary" data-act="flip">Retourner</button>`}</div>`;
@@ -930,10 +1033,153 @@ function resHTML(ok,n){
   <div class="row" style="justify-content:center"><button class="btn primary" data-act="again">Rejouer</button><button class="btn" data-act="gexit">Retour aux jeux</button></div></div>`;
 }
 
+/* ---------- Voix du téléphone (synthèse vocale gratuite) ---------- */
+const BCP={fr:'fr-FR',en:'en-US',es:'es-ES',it:'it-IT',de:'de-DE',pt:'pt-PT',ar:'ar-SA',ja:'ja-JP',zh:'zh-CN'};
+const canSpeak=()=>'speechSynthesis' in window&&typeof SpeechSynthesisUtterance!=='undefined';
+function voiceFor(lc){
+  const bc=(BCP[lc]||lc).toLowerCase(),vs=speechSynthesis.getVoices();
+  const n=v=>v.lang.replace('_','-').toLowerCase();
+  return vs.find(v=>n(v)===bc)||vs.find(v=>n(v).startsWith(lc))||null;
+}
+function utter(text,lc,rate){
+  const u=new SpeechSynthesisUtterance(text);u.lang=BCP[lc]||lc;
+  const v=voiceFor(lc);if(v)u.voice=v;u.rate=rate||1;return u;
+}
+function chunkText(t){
+  const parts=t.match(/[^.!?…؟。！？]+[.!?…؟。！？]*\s*/g)||[t],out=[];let cur='';
+  parts.forEach(x=>{if((cur+x).length>220&&cur){out.push(cur);cur=x;}else cur+=x;});
+  if(cur.trim())out.push(cur);
+  return out.flatMap(c=>{const r=[];while(c.length>260){let i=c.lastIndexOf(' ',240);if(i<50)i=240;r.push(c.slice(0,i));c=c.slice(i);}r.push(c);return r;});
+}
+function noVoiceHint(lc){
+  if(speechSynthesis.getVoices().length&&!voiceFor(lc))toast('Aucune voix installée pour cette langue : ajoutes-en une dans les réglages du téléphone.');
+}
+function speakText(text,lang,rate){
+  if(!canSpeak()){toast('La voix n’est pas disponible sur ce navigateur.');return;}
+  const lc=LC[lang]||'fr';
+  speechSynthesis.cancel();noVoiceHint(lc);
+  chunkText(String(text)).forEach(c=>speechSynthesis.speak(utter(c,lc,rate)));
+}
+let rdTok=0,marked=null;
+function clearMark(){if(marked){marked.style.background='';marked=null;}}
+function markPara(p){clearMark();marked=p;p.style.background='rgba(128,128,128,.18)';p.style.borderRadius='6px';try{p.scrollIntoView({block:'center',behavior:'smooth'});}catch(e){}}
+function setRt(){const b=document.querySelector('[data-act="rtoggle"]');if(b)b.textContent=S.speaking?'⏹':'🔊';}
+function stopSpeak(){rdTok++;S.speaking=false;clearMark();if(canSpeak())speechSynthesis.cancel();setRt();}
+function readFrom(ps,idx,tok,lc,rate){
+  if(tok!==rdTok)return;
+  if(idx>=ps.length){S.speaking=false;clearMark();setRt();return;}
+  const items=[];let chars=0,k=idx;
+  while(k<ps.length&&chars<5000){
+    const txt=ps[k].textContent.trim();
+    if(txt){chunkText(txt).forEach((c,j)=>items.push({t:c,p:ps[k],first:j===0}));chars+=txt.length;}
+    k++;
+  }
+  if(!items.length){readFrom(ps,k,tok,lc,rate);return;}
+  items.forEach((it,n)=>{
+    const u=utter(it.t,lc,rate);
+    if(it.first)u.onstart=()=>{if(tok===rdTok)markPara(it.p);};
+    if(n===items.length-1)u.onend=()=>{if(tok===rdTok)readFrom(ps,k,tok,lc,rate);};
+    u.onerror=ev=>{if(tok===rdTok&&ev&&ev.error!=='interrupted'&&ev.error!=='canceled'){stopSpeak();toast('Lecture à voix haute interrompue.');}};
+    speechSynthesis.speak(u);
+  });
+}
+function startRead(){
+  if(!canSpeak()){toast('La voix n’est pas disponible sur ce navigateur.');return;}
+  const ps=[...document.querySelectorAll('#text p')];if(!ps.length||!S.cur)return;
+  const top=(document.querySelector('.rbar')||{offsetHeight:60}).offsetHeight;
+  let i=ps.findIndex(p=>p.getBoundingClientRect().bottom>top+4);if(i<0)i=0;
+  const lc=LC[S.cur.lang]||'fr',rate=setg().rate||1,tok=++rdTok;
+  speechSynthesis.cancel();noVoiceHint(lc);
+  S.speaking=true;setRt();
+  readFrom(ps,i,tok,lc,rate);
+}
+
+/* ---------- IA gratuite : résumés et quiz (Gemini, clé gratuite de Google AI Studio) ---------- */
+const GEM={key:null,model:null};
+const GEM_MODELS=['gemini-flash-latest','gemini-2.5-flash','gemini-flash-lite-latest','gemini-2.5-flash-lite'];
+async function gemini(prompt,opt){
+  if(!GEM.key){const e=new Error('nokey');e.code='nokey';throw e;}
+  const models=GEM.model?[GEM.model,...GEM_MODELS.filter(m=>m!==GEM.model)]:GEM_MODELS;
+  let last=null;
+  for(const m of models){
+    const body={contents:[{role:'user',parts:[{text:prompt}]}],generationConfig:Object.assign({temperature:0.3},(opt&&opt.gen)||{})};
+    let r;
+    try{
+      r=await fetch('https://generativelanguage.googleapis.com/v1beta/models/'+m+':generateContent',
+        {method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':GEM.key},body:JSON.stringify(body)});
+    }catch(err){const e=new Error('net');e.code='net';throw e;}
+    if(!r.ok){
+      const eb=await r.json().catch(()=>({}));const msg=(eb&&eb.error&&eb.error.message)||'';
+      const e=new Error('http '+r.status);e.status=r.status;e.detail=m+' : '+r.status+' '+msg.slice(0,160);
+      e.code=(r.status===401||r.status===403||/API key not valid|API_KEY_INVALID|permission/i.test(msg))?'key':r.status===429?'quota':'http';
+      if(e.code==='key')throw e;
+      last=e;continue;   /* modèle indisponible ou quota à 0 : on essaie le suivant */
+    }
+    const j=await r.json();
+    const parts=(((j.candidates||[])[0]||{}).content||{}).parts||[];
+    const txt=parts.filter(x=>!x.thought).map(x=>x.text||'').join('').trim();
+    if(!txt){const e=new Error('empty');e.code='empty';e.detail=m+' : '+(((j.candidates||[])[0]||{}).finishReason||(j.promptFeedback&&j.promptFeedback.blockReason)||'réponse vide');last=e;continue;}
+    GEM.model=m;return txt;
+  }
+  throw last||new Error('model');
+}
+function gemErr(e){
+  const c=e&&e.code;
+  const base=c==='nokey'?'Ajoute d’abord ta clé Gemini.'
+    :c==='key'?'Clé refusée par Google : vérifie-la dans « Clé Gemini ».'
+    :c==='quota'?'Limite gratuite atteinte pour le moment : réessaie un peu plus tard.'
+    :c==='net'?'Pas de connexion internet.'
+    :c==='empty'?'Gemini n’a pas pu répondre pour ce passage.'
+    :c==='parse'?'La réponse de Gemini est inutilisable, réessaie.'
+    :'Gemini est indisponible pour le moment, réessaie.';
+  return base+(e&&e.detail?' ('+e.detail+')':'');
+}
+function gemSetupHTML(){
+  return `<h2>Résumés et quiz</h2>
+  <p class="muted">Cette fonction utilise l’IA gratuite de Google (Gemini). Il faut une clé gratuite, à créer une seule fois :</p>
+  <ol class="muted" style="padding-left:20px;margin:6px 0"><li>Ouvre <a href="https://aistudio.google.com/api-keys" target="_blank" rel="noopener" style="color:var(--a)">aistudio.google.com/api-keys</a> et connecte-toi avec Google.</li><li>Crée une clé (« Create API key »).</li><li>Copie-la et colle-la ici.</li></ol>
+  <label for="g-key">Clé Gemini</label><input id="g-key" placeholder="Colle la clé ici" autocomplete="off" autocapitalize="none" spellcheck="false">
+  <p class="muted" style="font-size:13px">${GEM.key?'Une clé est déjà enregistrée ; en coller une nouvelle la remplace. ':''}La clé reste sur ce téléphone. Le texte à résumer est envoyé à Google. Ne partage pas ta clé.</p>
+  <div class="row"><button class="btn primary" data-act="savegem">Enregistrer</button>${GEM.key?'<button class="btn danger" data-act="offgem">Supprimer la clé</button>':''}<button class="btn" data-act="closesheet">Fermer</button></div>`;
+}
+function sumMenuHTML(){
+  return `<h2>Résumé et quiz</h2><p class="muted">Uniquement à partir de ce que tu as déjà lu, sans spoiler de la suite.</p>
+  <div class="row" style="flex-direction:column"><button class="btn primary" data-act="gsummary" data-m="recent">Résumer le passage récent</button><button class="btn" data-act="gsummary" data-m="all">Résumer depuis le début</button><button class="btn" data-act="gquiz">Quiz sur ce passage</button></div>
+  <div class="row"><button class="btn" data-act="gemsetup">Clé Gemini</button><button class="btn" data-act="closesheet">Fermer</button></div>`;
+}
+function curProg(){
+  if(S.view==='reader'){const h=document.documentElement.scrollHeight-innerHeight;if(h>0)return Math.min(1,Math.max(0,scrollY/h));}
+  return (S.prog[S.who]||{})[S.cur?S.cur.id:'']||0;
+}
+function readPart(text,p,mode){
+  let end=p>0.02?Math.floor(text.length*p):Math.min(text.length,8000);
+  if(p>=0.97)end=text.length;
+  const size=mode==='all'?120000:9000;
+  return text.slice(Math.max(0,end-size),end);
+}
+async function buildCompQuiz(text,lang){
+  const prompt=`Passage (langue : ${lang}) :\n"""\n${text}\n"""\n\nÉcris 6 questions à choix multiples en ${lang} pour vérifier que le lecteur a bien compris ce passage. Chaque question a 4 options courtes et distinctes, dont une seule est correcte. "answer" est l’index (de 0 à 3) de la bonne option et "expl" une explication d’une phrase. Les questions portent uniquement sur ce que dit le passage, sans rien inventer.`;
+  const raw=await gemini(prompt,{gen:{temperature:0.4,responseMimeType:'application/json',responseSchema:{type:'ARRAY',items:{type:'OBJECT',properties:{q:{type:'STRING'},options:{type:'ARRAY',items:{type:'STRING'}},answer:{type:'INTEGER'},expl:{type:'STRING'}},required:['q','options','answer']}}}});
+  let arr;
+  try{arr=JSON.parse(raw.replace(/^```(?:json)?\s*|\s*```$/g,'').trim());}
+  catch(e){const er=new Error('parse');er.code='parse';throw er;}
+  const qs=[];
+  (Array.isArray(arr)?arr:[]).forEach(o=>{
+    if(!o||typeof o.q!=='string'||!Array.isArray(o.options))return;
+    const ans=o.options[o.answer];if(ans===undefined)return;
+    const a=String(ans).trim();
+    const opts=[...new Set(o.options.map(x=>String(x).trim()).filter(Boolean))];
+    if(opts.length<3||!opts.includes(a))return;
+    qs.push({q:o.q.trim(),ctx:'',options:shuf(opts),answer:a,expl:typeof o.expl==='string'?o.expl.trim():''});
+  });
+  if(qs.length<3){const er=new Error('parse');er.code='parse';throw er;}
+  return qs;
+}
+
 /* ---------- Sauvegarde et transfert ---------- */
 async function exportAll(){
   const keys=await DB.tx('readonly',s=>s.getAllKeys());
-  const out={};for(const k of keys)out[k]=await sget(k,null);
+  const out={};for(const k of keys){if(k==='gemini')continue;out[k]=await sget(k,null);}
   const blob=new Blob([JSON.stringify(out)],{type:'application/json'});
   const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='entre-les-lignes-sauvegarde.json';
   document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),5000);
@@ -955,6 +1201,61 @@ async function importAll(file){
 
 /* ---------- Actions (clics) ---------- */
 const ACT={
+  speakword(){const l=S.look;if(l)speakText(l.forme||l.mot,l.lang,0.9);},
+  speakvoc(el){const e=S.vocab[S.who].find(x=>x.id===el.dataset.id);if(e)speakText(e.mot,e.lang,0.9);},
+  speakgame(){const g=S.game;if(g&&g.type==='flash'&&g.q[g.i])speakText(g.q[g.i].mot,g.q[g.i].lang,0.9);},
+  selSpeak(){const t=S.sel;if(t&&S.cur)speakText(t.slice(0,3000),S.cur.lang,setg().rate||1);},
+  rtoggle(){if(S.speaking)stopSpeak();else startRead();},
+  rate(el){saveSet({rate:Number(el.dataset.v)});document.querySelectorAll('#rateseg button').forEach(b=>b.classList.toggle('on',b===el));},
+  gemsetup(){sheet(gemSetupHTML());},
+  async savegem(){
+    let k=($('#g-key').value||'').trim();
+    if(k.includes('='))k=k.slice(k.lastIndexOf('=')+1);
+    k=k.replace(/[\s"'`]/g,'');
+    if(!/^[\w.~-]{20,}$/.test(k)){toast('Clé non reconnue : copie uniquement la clé, sans espace ni texte autour.');return;}
+    GEM.key=k;GEM.model=null;await sset('gemini',k);closeSheet();toast('Clé enregistrée.');
+  },
+  async offgem(){GEM.key=null;GEM.model=null;await sdel('gemini');closeSheet();toast('Clé supprimée de ce téléphone.');},
+  gsum(){
+    if(!S.content||S.content.type!=='text')return;
+    sheet(GEM.key?sumMenuHTML():gemSetupHTML());
+  },
+  async gsummary(el){
+    if(!S.content||S.content.type!=='text')return;
+    const mode=el.dataset.m;
+    const part=readPart(S.content.text,curProg(),mode);
+    if(!part.trim()){toast('Rien à résumer pour le moment.');return;}
+    closeSheetKeep();const tok=++S.tok;
+    sheet('<h2>Résumé</h2><p class="muted">Gemini lit le passage…</p>');
+    const tgt=target(),lang=S.cur.lang;
+    const prompt=`Passage (langue : ${lang}) :\n"""\n${part}\n"""\n\nRésume ce passage en ${tgt}. Écris d’abord un paragraphe de 4 à 6 phrases, puis une ligne vide, puis 3 à 5 points clés, chacun sur sa ligne et commençant par « • ». Texte simple, sans Markdown, sans introduction. Ne dis rien qui ne soit pas dans le passage.`;
+    try{
+      let r=await gemini(prompt);
+      if(tok!==S.tok)return;
+      r=r.replace(/\*\*/g,'').replace(/^\s*[*-]\s+/gm,'• ');
+      sheet(`<h2>Résumé</h2><p class="muted">${mode==='all'?'Depuis le début, jusqu’où tu as lu.':'Le passage que tu viens de lire.'}</p><p class="answer">${esc(r)}</p><div class="row"><button class="btn primary" data-act="gsum">Retour</button><button class="btn" data-act="closesheet">Fermer</button></div>`);
+    }catch(e){
+      if(tok!==S.tok)return;
+      sheet(`<h2>Résumé</h2><p class="muted">${esc(gemErr(e))}</p><div class="row"><button class="btn primary" data-act="gsum">Retour</button><button class="btn" data-act="closesheet">Fermer</button></div>`);
+    }
+  },
+  async gquiz(){
+    if(!S.content||S.content.type!=='text')return;
+    const part=readPart(S.content.text,curProg(),'recent');
+    if(!part.trim()){toast('Rien à interroger pour le moment.');return;}
+    closeSheetKeep();const tok=++S.tok;
+    sheet('<h2>Quiz</h2><p class="muted">Création des questions…</p>');
+    try{
+      const qs=await buildCompQuiz(part,S.cur.lang);
+      if(tok!==S.tok)return;
+      saveProg();S.lastK='comp';
+      S.game={type:'qcm',kind:'comp',qs,i:0,ok:0,ans:null};
+      closeSheet();S.view='game';render();window.scrollTo(0,0);
+    }catch(e){
+      if(tok!==S.tok)return;
+      sheet(`<h2>Quiz</h2><p class="muted">${esc(gemErr(e))}</p><div class="row"><button class="btn primary" data-act="gsum">Retour</button><button class="btn" data-act="closesheet">Fermer</button></div>`);
+    }
+  },
   pick(el){S.who=el.dataset.k;S.shelf=S.who;go('home');cloudSync(false);},
   sync(){cloudSync(true);},
   cloudsheet(){sheet(cloudHTML());},
@@ -1027,18 +1328,40 @@ document.addEventListener('change',async e=>{
   if(t.id==='f-mode'){$('#p-text').hidden=t.value!=='text';$('#p-img').hidden=t.value!=='img';}
   else if(t.id==='f-kind'&&t.value==='BD'){$('#f-mode').value='img';$('#p-text').hidden=true;$('#p-img').hidden=false;}
   else if(t.id==='f-file'&&t.files[0]){
-    const f=t.files[0];const r=new FileReader();
-    r.onload=()=>{$('#f-text').value=r.result;if(!$('#f-title').value)$('#f-title').value=f.name.replace(/\.[^.]+$/,'');$('#f-status').textContent=Math.round(String(r.result).length/1000)+' k caractères chargés.';};
-    r.readAsText(f);
+    const f=t.files[0];
+    const st=()=>$('#f-status')||{};
+    const fill=txt=>{
+      if(!$('#f-text'))return;
+      $('#f-text').value=txt;if(!$('#f-title').value)$('#f-title').value=f.name.replace(/\.[^.]+$/,'');
+      st().textContent=Math.round(txt.length/1000)+' k caractères chargés.';
+    };
+    if(isPdf(f)){
+      st().textContent='Lecture du PDF…';
+      try{fill(await pdfText(f,(p,n)=>{st().textContent='Lecture du PDF, page '+p+' sur '+n+'…';}));}
+      catch(err){
+        st().textContent=err&&err.scan
+          ?'Ce PDF ne contient pas de texte (scan ou images). Choisis « Images de BD » plus haut pour l’importer page par page.'
+          :'Impossible de lire ce PDF. Il faut une connexion internet la première fois, et le PDF ne doit pas être protégé.';
+      }
+    }else{
+      const r=new FileReader();
+      r.onload=()=>fill(String(r.result));
+      r.readAsText(f);
+    }
   }
   else if(t.id==='f-imgs'){
     const files=[...t.files].sort((a,b)=>a.name.localeCompare(b.name,undefined,{numeric:true}));
     S.pend.pages=[];const stt=$('#f-status');
+    let pdfFail=false;
     for(let i=0;i<files.length;i++){
-      stt.textContent='Préparation de la page '+(i+1)+' sur '+files.length+'…';
-      try{S.pend.pages.push(await shrink(files[i]));}catch(err){}
+      const f=files[i];
+      stt.textContent='Préparation du fichier '+(i+1)+' sur '+files.length+'…';
+      try{
+        if(isPdf(f))S.pend.pages.push(...await pdfImages(f,(p,n)=>{stt.textContent='Fichier '+(i+1)+' sur '+files.length+', page '+p+' sur '+n+'…';}));
+        else S.pend.pages.push(await shrink(f));
+      }catch(err){if(isPdf(f))pdfFail=true;}
     }
-    stt.textContent=S.pend.pages.length+' page'+(S.pend.pages.length>1?'s':'')+' prête'+(S.pend.pages.length>1?'s':'')+'.';
+    stt.textContent=S.pend.pages.length+' page'+(S.pend.pages.length>1?'s':'')+' prête'+(S.pend.pages.length>1?'s':'')+'.'+(pdfFail?' Un PDF n’a pas pu être lu (connexion internet requise la première fois).':'');
   }
   else if(t.id==='f-target')saveSet({target:t.value});
   else if(t.id==='imp'&&t.files[0])importAll(t.files[0]);
@@ -1048,6 +1371,7 @@ document.addEventListener('change',async e=>{
 async function loadAll(){
   const [names,books,va,vb,pa,pb,sa,sb,cl]=await Promise.all([sget('names',null),sget('books',[]),sget('vocab:a',[]),sget('vocab:b',[]),sget('prog:a',{}),sget('prog:b',{}),sget('settings:a',{}),sget('settings:b',{}),sget('cloud',null)]);
   CL.cfg=cl;
+  GEM.key=await sget('gemini',null);
   if(names)S.names=names;
   S.books=books;S.vocab={a:va,b:vb};S.prog={a:pa,b:pb};S.set={a:sa,b:sb};
 }
@@ -1057,6 +1381,7 @@ async function init(){
   catch(e){$('#main').innerHTML='<p class="center">Le stockage du navigateur est bloqué (navigation privée ?). Ouvre le site dans un onglet normal.</p>';return;}
   await loadAll();
   await applyInvite();
+  try{if(canSpeak())speechSynthesis.getVoices();}catch(e){}
   try{if(navigator.storage&&navigator.storage.persist)navigator.storage.persist();}catch(e){}
   go('who');
 }
